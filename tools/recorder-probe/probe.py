@@ -121,26 +121,37 @@ def name_field(name: str, size: int = 24) -> bytes:
     return raw + b"\x00" * (size - len(raw))
 
 
+FILE_ENTRY = 32  # duration(4) size(4) name(24), as seen on the HR193
+
+
 def parse_file_list(body: bytes):
-    """body = bytes after type+cmd. Expected: count(4) + N * [time(4) size(4) name(20)]."""
+    """body = bytes after type+cmd.
+
+    Layout seen on the device (2026-12-16 capture): count(4) then N entries of
+    [duration_s(4) size(4) name(24)]. Unlike the frame header, these integers are
+    big-endian. A 24-character name fills its field with no NUL after it.
+    """
     out = {"raw_len": len(body)}
-    if len(body) >= 4:
-        (count,) = struct.unpack("<I", body[:4])
-        rest = body[4:]
-        out["count_field"] = count
-        if len(rest) % 28 == 0:
-            files = []
-            for i in range(0, len(rest), 28):
-                t, size = struct.unpack("<II", rest[i:i + 8])
-                files.append({
-                    "time_s": t,
-                    "time_as_date": dt.datetime.fromtimestamp(t).isoformat() if t > 1_000_000_000 else None,
-                    "size": size,
-                    "name": cstr(rest[i + 8:i + 28]),
-                })
-            out["files"] = files
-        else:
-            out["note"] = "entries are not 28 bytes; see raw hex in log"
+    if len(body) < 4:
+        return out
+    (count,) = struct.unpack(">I", body[:4])
+    rest = body[4:]
+    out["count_field"] = count
+    if len(rest) % FILE_ENTRY:
+        out["note"] = f"entries are not {FILE_ENTRY} bytes; see raw hex in log"
+        return out
+    files = []
+    for i in range(0, len(rest), FILE_ENTRY):
+        duration, size = struct.unpack(">II", rest[i:i + 8])
+        files.append({
+            "duration_s": duration,
+            "size": size,
+            "bytes_per_s": round(size / duration) if duration else None,
+            "name": cstr(rest[i + 8:i + FILE_ENTRY]),
+        })
+    out["files"] = files
+    if count != len(files):
+        out["note"] = f"count field says {count}, packet holds {len(files)} (list may span packets)"
     return out
 
 
@@ -352,7 +363,7 @@ async def cmd_download(args, log):
                 break
             for f in parse_file_list(b[2:]).get("files", []):
                 if f["name"] == args.file:
-                    duration = f["time_s"] if f["time_s"] < 1_000_000_000 else None
+                    duration = f["duration_s"] or None
                     report["listed"] = f
 
         await s.send(T_FILE, 2, struct.pack("<I", 0) + name_field(args.file))
@@ -464,8 +475,12 @@ def selftest():
     assert [s for s, _ in out] == [1, 2] and out[0][1] == bytes([0, 3]) and len(out[1][1]) == 302
     be = build_frame(7, b"\x00\x04\x50", endian=">")
     assert Deframer().feed(be)[0] == (7, b"\x00\x04\x50")
-    lst = struct.pack("<I", 1) + struct.pack("<II", 125, 4000) + name_field("REC0001.wav", 20)
-    assert parse_file_list(lst)["files"][0]["name"] == "REC0001.wav"
+    # file list as the HR193 sends it: big-endian count, 32-byte entries, 24-char name with no NUL
+    lst = struct.pack(">I", 2) + struct.pack(">II", 10, 21600) + b"call20261215-230630.opus" \
+        + struct.pack(">II", 0, 0) + name_field("REC1.opus")
+    files = parse_file_list(lst)["files"]
+    assert [(f["name"], f["duration_s"], f["size"]) for f in files] == \
+        [("call20261215-230630.opus", 10, 21600), ("REC1.opus", 0, 0)]
     print("selftest ok: CRC, framing, fragmentation, byte-order detection, file-list parsing")
 
 
