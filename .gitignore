@@ -46,3 +46,8 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# recorder probe: device captures, audio, local venv
+tools/recorder-probe/probe-output/
+tools/recorder-probe/.venv/
+tools/recorder-probe/__pycache__/
