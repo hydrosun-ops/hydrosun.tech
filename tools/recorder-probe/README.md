@@ -34,4 +34,4 @@ Zip the `probe-output/` folder and share it. It holds:
 
 - `report.txt`: the summary of each run
 - `log.jsonl`: every raw byte sent and received
-- the downloaded audio (`.bin`). If the format isn't obvious, it also writes `.pcm16k.wav` and `.pcm8k.wav`. Play both: if one sounds like normal speech, that's the format.
+- the downloaded audio (`.bin`). The HR193 stores bare Opus packets with no container, so the probe also writes a playable `.ogg`, and a `.wav` if `ffmpeg` is installed (`brew install ffmpeg`). If the data isn't Opus and the format isn't obvious, it writes `.pcm16k.wav` and `.pcm8k.wav` instead. Play both: if one sounds like normal speech, that's the format.

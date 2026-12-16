@@ -31,7 +31,9 @@ import datetime as dt
 import json
 import math
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -194,6 +196,106 @@ def sniff_audio(data: bytes, seconds_hint=None):
                         "were written so you can listen and say which one sounds right.")
     elif guess == "unknown":
         info["note"] = "High entropy, no header: compressed (Opus/ADPCM/etc). Ask vendor for codec."
+    return info
+
+
+# ---------------------------------------------------------------- raw Opus
+# The HR193 stores .opus files as bare Opus packets in fixed-size slots
+# (40 bytes, 20 ms each, padded with Opus's own padding), no Ogg container.
+
+_OPUS_BW = ["NB", "MB", "WB", "SWB", "FB"]
+_OPUS_RATE = {"NB": 8000, "MB": 12000, "WB": 16000, "SWB": 24000, "FB": 48000}
+
+
+def opus_toc(toc: int):
+    """Mode, bandwidth and frame length (in 48 kHz samples) from an Opus TOC byte (RFC 6716 3.1)."""
+    cfg = toc >> 3
+    if cfg < 12:
+        mode, bw, dur = "SILK", _OPUS_BW[cfg // 4], [480, 960, 1920, 2880][cfg % 4]
+    elif cfg < 16:
+        mode, bw, dur = "Hybrid", "SWB" if cfg < 14 else "FB", [480, 960][cfg % 2]
+    else:
+        mode, bw, dur = "CELT", ["NB", "WB", "SWB", "FB"][(cfg - 16) // 4], [120, 240, 480, 960][cfg % 4]
+    return mode, bw, dur
+
+
+def opus_packet_samples(pkt: bytes) -> int:
+    """Samples (at 48 kHz) one Opus packet decodes to."""
+    _, _, dur = opus_toc(pkt[0])
+    code = pkt[0] & 3
+    frames = 1 if code == 0 else 2 if code in (1, 2) else (pkt[1] & 0x3F if len(pkt) > 1 else 0)
+    return dur * frames
+
+
+def find_opus_slots(data: bytes):
+    """Return the slot size if data looks like fixed-size raw Opus packets, else None."""
+    for size in range(16, 257):
+        n = len(data) // size
+        if n < 5 or len(data) % size:
+            continue
+        slots = [data[i:i + size] for i in range(0, len(data), size)]
+        if len({s[0] >> 3 for s in slots}) == 1 and all(opus_packet_samples(s) for s in slots):
+            return size
+    return None
+
+
+def _ogg_crc(b: bytes) -> int:
+    c = 0
+    for x in b:
+        c ^= x << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if c & 0x80000000 else (c << 1) & 0xFFFFFFFF
+    return c
+
+
+def _ogg_page(payload: bytes, granule: int, seq: int, flags: int, serial: int = 1) -> bytes:
+    lacing, n = [], len(payload)
+    while n >= 255:
+        lacing.append(255)
+        n -= 255
+    lacing.append(n)
+    hdr = b"OggS" + bytes([0, flags]) + struct.pack("<qIII", granule, serial, seq, 0) \
+        + bytes([len(lacing)]) + bytes(lacing)
+    page = hdr + payload
+    return page[:22] + struct.pack("<I", _ogg_crc(page)) + page[26:]
+
+
+def write_ogg_opus(path, packets, input_rate: int):
+    """Wrap bare Opus packets (mono) in an Ogg Opus file (RFC 7845) any player can open."""
+    head = b"OpusHead" + bytes([1, 1]) + struct.pack("<HIhB", 312, input_rate, 0, 0)
+    tags = b"OpusTags" + struct.pack("<I", 5) + b"probe" + struct.pack("<I", 0)
+    pages = [_ogg_page(head, 0, 0, 2), _ogg_page(tags, 0, 1, 0)]
+    granule = 0
+    for i, p in enumerate(packets):
+        granule += opus_packet_samples(p)
+        pages.append(_ogg_page(p, granule, i + 2, 4 if i == len(packets) - 1 else 0))
+    with open(path, "wb") as f:
+        f.write(b"".join(pages))
+    return granule / 48000
+
+
+def save_raw_opus(data: bytes, base: str):
+    """If data is bare Opus packets, write base.ogg and (when ffmpeg is installed) base.wav."""
+    size = find_opus_slots(data)
+    if not size:
+        return None
+    mode, bw, dur = opus_toc(data[0])
+    packets = [data[i:i + size] for i in range(0, len(data), size)]
+    rate = _OPUS_RATE[bw]
+    info = {"codec": f"raw Opus, {mode} {bw} ({rate} Hz), {dur / 48:g} ms frames, "
+                     f"{size}-byte packets, {size * 8 * 48000 // dur / 1000:g} kbps",
+            "packets": len(packets)}
+    info["seconds"] = round(write_ogg_opus(base + ".ogg", packets, rate), 2)
+    info["ogg"] = base + ".ogg"
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        r = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", base + ".ogg", "-ar", str(rate), base + ".wav"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            info["wav"] = base + ".wav"
+        info["ffmpeg_errors"] = r.stderr.strip() or None
+    else:
+        info["wav"] = "ffmpeg not installed: play the .ogg instead (VLC, or a browser)"
     return info
 
 
@@ -456,7 +558,12 @@ def save_audio(label, data, seconds, report):
     report["bytes"] = len(data)
     if data:
         report["audio"] = sniff_audio(data, seconds)
-        if report["audio"]["container_guess"] == "unknown":
+        opus = save_raw_opus(data, os.path.join(OUT, safe))
+        if opus:
+            report["audio"]["container_guess"] = "none (bare Opus packets)"
+            report["audio"].pop("note", None)
+            report["audio"]["opus"] = opus
+        elif report["audio"]["container_guess"] == "unknown":
             write_wav(os.path.join(OUT, f"{safe}.pcm16k.wav"), data, 16000)
             write_wav(os.path.join(OUT, f"{safe}.pcm8k.wav"), data, 8000)
 
@@ -481,7 +588,17 @@ def selftest():
     files = parse_file_list(lst)["files"]
     assert [(f["name"], f["duration_s"], f["size"]) for f in files] == \
         [("call20261215-230630.opus", 10, 21600), ("REC1.opus", 0, 0)]
-    print("selftest ok: CRC, framing, fragmentation, byte-order detection, file-list parsing")
+    # raw Opus slots: 40-byte SILK WB 20 ms packets, code 3 with padding, like the HR193 writes
+    slot = bytes([0x4B, 0x41, 0x1E]) + os.urandom(7) + bytes(30)
+    assert opus_toc(0x4B) == ("SILK", "WB", 960) and opus_packet_samples(slot) == 960
+    assert find_opus_slots(slot * 50) == 40 and find_opus_slots(os.urandom(2000)) is None
+    tmp = os.path.join(OUT, "_selftest.ogg")
+    os.makedirs(OUT, exist_ok=True)
+    assert write_ogg_opus(tmp, [slot] * 50, 16000) == 1.0
+    ogg = open(tmp, "rb").read()
+    os.remove(tmp)
+    assert ogg[:4] == b"OggS" and ogg.count(b"OggS") == 52 and _ogg_crc(b"OggS") == 0x5FB0A94F
+    print("selftest ok: CRC, framing, fragmentation, byte-order detection, file-list parsing, raw Opus to Ogg")
 
 
 # ---------------------------------------------------------------- main
